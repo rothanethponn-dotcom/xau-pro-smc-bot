@@ -1,0 +1,50 @@
+name: XAU Pro SMC 24/7 Cloud Alerts
+
+on:
+  schedule:
+    # Every 5 minutes during London + NY Killzone (07:00-19:55 UTC = 14:00-02:55 Cambodia time, Mon-Fri)
+    - cron: '*/5 7-19 * * 1-5'
+    # Daily 24H Summary at 00:00 UTC (07:00 AM Cambodia time, Tue-Sat)
+    - cron: '0 0 * * 2-6'
+    # Weekly Mon-Fri Summary at 01:00 UTC Saturday (08:00 AM Cambodia time)
+    - cron: '0 1 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run XAU Pro SMC Bot
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+        run: |
+          if [ "${{ github.event.schedule }}" = "0 0 * * 2-6" ]; then
+            python bot.py --summary daily
+          elif [ "${{ github.event.schedule }}" = "0 1 * * 6" ]; then
+            python bot.py --summary weekly
+          else
+            python bot.py
+          fi
+
+      - name: Save state.json
+        run: |
+          git config user.name "XAU Pro Bot"
+          git config user.email "bot@users.noreply.github.com"
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git add state.json
+            git commit -m "Update state.json"
+            git push
+          fi
