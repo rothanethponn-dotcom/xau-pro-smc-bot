@@ -105,9 +105,13 @@ def resample_4h(bars_1h):
     return [grouped[k] for k in sorted(grouped.keys())]
 
 
-def fetch_spot_oanda_price():
+def fetch_spot_oanda_and_dxy():
+    spot, dxy_str = None, "N/A"
     try:
-        body = json.dumps({"symbols": {"tickers": ["OANDA:XAUUSD"]}, "columns": ["close"]}).encode("utf-8")
+        body = json.dumps({
+            "symbols": {"tickers": ["OANDA:XAUUSD", "TVC:DXY"]},
+            "columns": ["close", "change"],
+        }).encode("utf-8")
         req = urllib.request.Request(
             "https://scanner.tradingview.com/cfd/scan",
             data=body,
@@ -115,22 +119,49 @@ def fetch_spot_oanda_price():
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=10) as r:
-            d = json.loads(r.read().decode("utf-8"))
-        val = d["data"][0]["d"][0]
-        if val is not None:
-            return float(val)
+            rows = json.loads(r.read().decode("utf-8")).get("data", [])
+        for row in rows:
+            if row.get("s") == "OANDA:XAUUSD" and row["d"][0] is not None:
+                spot = float(row["d"][0])
+            elif row.get("s") == "TVC:DXY" and row["d"][0] is not None:
+                chg = float(row["d"][1]) if row["d"][1] is not None else 0.0
+                sign = "+" if chg >= 0 else ""
+                icon = "🟢 UP" if chg > 0.05 else ("🔴 DOWN" if chg < -0.05 else "⚪ FLAT")
+                dxy_str = f"{float(row['d'][0]):.3f} ({sign}{chg:.2f}% {icon})"
     except Exception:
         pass
+    if spot is None:
+        try:
+            req = urllib.request.Request(
+                "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            spot = float(d[0]["spreadProfilePrices"][0]["bid"])
+        except Exception:
+            pass
+    return spot, dxy_str
+
+
+def has_imminent_usd_red_news(window_mins: int = 30):
     try:
         req = urllib.request.Request(
-            "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+            "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
             headers={"User-Agent": "Mozilla/5.0"},
         )
-        with urllib.request.urlopen(req, timeout=10) as r:
-            d = json.loads(r.read().decode("utf-8"))
-        return float(d[0]["spreadProfilePrices"][0]["bid"])
+        with urllib.request.urlopen(req, timeout=8) as r:
+            events = json.loads(r.read().decode("utf-8"))
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        for e in events:
+            if e.get("country") == "USD" and e.get("impact") == "High" and e.get("date"):
+                ev_dt = datetime.datetime.fromisoformat(e["date"])
+                diff_m = (ev_dt.timestamp() - now_ts) / 60.0
+                if -window_mins <= diff_m <= window_mins:
+                    return True, e.get("title", "USD High Impact News")
     except Exception:
-        return None
+        pass
+    return False, None
 
 
 def apply_basis_offset(bars, offset: float):
@@ -150,17 +181,17 @@ def apply_basis_offset(bars, offset: float):
 
 def load_all_timeframes():
     source = "OANDA:XAUUSD Spot"
+    spot, dxy_str = fetch_spot_oanda_and_dxy()
     if os.environ.get("TWELVEDATA_API_KEY", "").strip():
         b5 = fetch_twelvedata("5m", 300)
         b15 = fetch_twelvedata("15m", 300)
         b1h = fetch_twelvedata("60m", 300)
         b4h = fetch_twelvedata("4h", 250)
         if b5 and b15 and b1h and b4h:
-            return {"5m": b5, "15m": b15, "1h": b1h, "4h": b4h}, "Spot XAU/USD"
+            return {"5m": b5, "15m": b15, "1h": b1h, "4h": b4h}, "Spot XAU/USD", dxy_str
     b5 = fetch_yahoo("5m", "5d")
     b15 = fetch_yahoo("15m", "1mo")
     b1h = fetch_yahoo("60m", "3mo")
-    spot = fetch_spot_oanda_price()
     if spot is not None and b5:
         offset = spot - b5[-1]["c"]
         b5 = apply_basis_offset(b5, offset)
@@ -169,7 +200,7 @@ def load_all_timeframes():
     else:
         source = "COMEX Gold (GC=F)"
     b4h = resample_4h(b1h)
-    return {"5m": b5, "15m": b15, "1h": b1h, "4h": b4h}, source
+    return {"5m": b5, "15m": b15, "1h": b1h, "4h": b4h}, source, dxy_str
 
 
 # --- Indicators (Pine Script v6 compatible math) ---
@@ -371,6 +402,7 @@ def evaluate_signal(bars, htf_1h, htf_4h, mode: str, idx: int = -2):
         "tp2": round(tp2, 2),
         "adx": round(adx[i], 1),
         "rsi": round(rsi[i], 1),
+        "atr": round(a, 2),
         "tp1_hit": False,
         "status": "OPEN",
     }
@@ -455,7 +487,7 @@ def check_active_trade(tf_name, trade, latest_bar, state):
     return msg
 
 
-def format_signal_card(tf_name, mode_label, sig, trends, source):
+def format_signal_card(tf_name, mode_label, sig, trends, source, dxy_str="N/A"):
     icon = "🟢 BUY 📈" if sig["side"] == "BUY" else "🔴 SELL 📉"
     return (
         f"🚨 <b>XAUUSD ALERT — {tf_name} ({mode_label})</b>\n"
@@ -467,6 +499,7 @@ def format_signal_card(tf_name, mode_label, sig, trends, source):
         f"🏆 TP2 (1:2): <code>{sig['tp2']:.2f}</code>\n\n"
         f"📊 M5: {trends['M5']} | M15: {trends['M15']}\n"
         f"📊 1H: {trends['1H']} | 4H: {trends['4H']}\n"
+        f"💵 DXY: <b>{dxy_str}</b>\n"
         f"⚡ ADX: <b>{sig['adx']}</b> | RSI: <b>{sig['rsi']}</b>\n"
         f"🕒 {kh_time_str(sig['bar_t'])} (KH) • {source}\n\n"
         f"⚠️ <i>ចូល 1 trade ម្ដង • បិទ 50% + BE នៅ TP1</i>"
@@ -499,7 +532,7 @@ def run_summary(kind: str, state, price: float, trends: dict):
 
 def main():
     args = sys.argv[1:]
-    tfs, source = load_all_timeframes()
+    tfs, source, dxy_str = load_all_timeframes()
     m5_t, m5_lbl, _ = trend_label(tfs["5m"])
     m15_t, m15_lbl, _ = trend_label(tfs["15m"])
     h1_t, h1_lbl, _ = trend_label(tfs["1h"])
@@ -509,7 +542,8 @@ def main():
     state = load_state()
 
     if "--status" in args:
-        print(f"OK | {source} | Price={price:.2f} | M5={m5_t} M15={m15_t} 1H={h1_t} 4H={h4_t}")
+        news_block, news_title = has_imminent_usd_red_news(30)
+        print(f"OK | {source} | Price={price:.2f} | DXY={dxy_str} | M5={m5_t} M15={m15_t} 1H={h1_t} 4H={h4_t} | RedNews={news_title}")
         return
 
     if "--summary" in args:
@@ -525,24 +559,44 @@ def main():
             send_telegram(f"😎 <b>កំពូលអ្នកត្រេត — Update</b>\n{upd}\n🕒 {kh_time_str()} (KH)")
             print(f"TRADE_UPDATE {tf_name}: {upd}")
 
-    # 2. Evaluate new signals on latest completed bar (-2)
+    # 2. Skip new entries if USD High-Impact Red Folder News is within +/-30 mins
+    news_block, news_title = has_imminent_usd_red_news(30)
+    if news_block:
+        save_state(state)
+        print(f"NEWS_BLOCKED | {news_title} | {source} {price:.2f}")
+        return
+
+    # 3. Evaluate new signals on latest completed bar (-2) with strict freshness & anti-overlap
+    now_utc = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     checks = [
-        ("M5", "Normal", tfs["5m"], "Normal"),
-        ("M15", "Strict A+", tfs["15m"], "Strict"),
+        ("M5", "Normal", tfs["5m"], "Normal", 6 * 60),
+        ("M15", "Strict A+", tfs["15m"], "Strict", 16 * 60),
     ]
     alerts_sent = 0
-    for tf_name, mode_lbl, bars, mode in checks:
+    for tf_name, mode_lbl, bars, mode, max_age_sec in checks:
+        # Never spam an overlapping signal if a trade is already active on this TF
+        if state["active"].get(tf_name) and state["active"][tf_name].get("status") == "OPEN":
+            continue
         sig = evaluate_signal(bars, h1_t, h4_t, mode, idx=-2)
-        if sig and sig["bar_t"] > state["last_bar"].get(tf_name, 0):
-            state["last_bar"][tf_name] = sig["bar_t"]
-            state["active"][tf_name] = sig
-            card = format_signal_card(tf_name, mode_lbl, sig, trends, source)
-            send_telegram(card)
-            alerts_sent += 1
-            print(f"ALERT_SENT {tf_name}: {sig['side']} @ {sig['entry']}")
+        if not sig or sig["bar_t"] <= state["last_bar"].get(tf_name, 0):
+            continue
+        # Anti-stale check: bar close must be fresh AND live price still near entry (<= 0.8x ATR)
+        bar_close_t = sig["bar_t"] + (300 if tf_name == "M5" else 900)
+        age_sec = now_utc - bar_close_t
+        price_drift = abs(price - sig["entry"])
+        if age_sec > max_age_sec or price_drift > 0.8 * sig.get("atr", 5.0):
+            print(f"SKIP_STALE {tf_name}: age={age_sec}s drift={price_drift:.2f}")
+            continue
+
+        state["last_bar"][tf_name] = sig["bar_t"]
+        state["active"][tf_name] = sig
+        card = format_signal_card(tf_name, mode_lbl, sig, trends, source, dxy_str)
+        send_telegram(card)
+        alerts_sent += 1
+        print(f"ALERT_SENT {tf_name}: {sig['side']} @ {sig['entry']}")
 
     save_state(state)
-    print(f"CHECK_DONE | {source} {price:.2f} | M5={m5_t} M15={m15_t} 1H={h1_t} 4H={h4_t} | alerts={alerts_sent}")
+    print(f"CHECK_DONE | {source} {price:.2f} | DXY={dxy_str} | M5={m5_t} M15={m15_t} 1H={h1_t} 4H={h4_t} | alerts={alerts_sent}")
 
 
 if __name__ == "__main__":
