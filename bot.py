@@ -105,8 +105,51 @@ def resample_4h(bars_1h):
     return [grouped[k] for k in sorted(grouped.keys())]
 
 
+def fetch_spot_oanda_price():
+    try:
+        body = json.dumps({"symbols": {"tickers": ["OANDA:XAUUSD"]}, "columns": ["close"]}).encode("utf-8")
+        req = urllib.request.Request(
+            "https://scanner.tradingview.com/cfd/scan",
+            data=body,
+            headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        val = d["data"][0]["d"][0]
+        if val is not None:
+            return float(val)
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(
+            "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        return float(d[0]["spreadProfilePrices"][0]["bid"])
+    except Exception:
+        return None
+
+
+def apply_basis_offset(bars, offset: float):
+    if abs(offset) < 0.01:
+        return bars
+    return [
+        {
+            "t": b["t"],
+            "o": round(b["o"] + offset, 2),
+            "h": round(b["h"] + offset, 2),
+            "l": round(b["l"] + offset, 2),
+            "c": round(b["c"] + offset, 2),
+        }
+        for b in bars
+    ]
+
+
 def load_all_timeframes():
-    source = "COMEX Gold (GC=F)"
+    source = "OANDA:XAUUSD Spot"
     if os.environ.get("TWELVEDATA_API_KEY", "").strip():
         b5 = fetch_twelvedata("5m", 300)
         b15 = fetch_twelvedata("15m", 300)
@@ -117,6 +160,14 @@ def load_all_timeframes():
     b5 = fetch_yahoo("5m", "5d")
     b15 = fetch_yahoo("15m", "1mo")
     b1h = fetch_yahoo("60m", "3mo")
+    spot = fetch_spot_oanda_price()
+    if spot is not None and b5:
+        offset = spot - b5[-1]["c"]
+        b5 = apply_basis_offset(b5, offset)
+        b15 = apply_basis_offset(b15, offset)
+        b1h = apply_basis_offset(b1h, offset)
+    else:
+        source = "COMEX Gold (GC=F)"
     b4h = resample_4h(b1h)
     return {"5m": b5, "15m": b15, "1h": b1h, "4h": b4h}, source
 
