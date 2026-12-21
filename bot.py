@@ -44,6 +44,33 @@ def send_telegram(html_text: str) -> bool:
         return bool(resp.get("ok"))
 
 
+WORKER_SYNC_URL = "https://xau-pro-tg-ai.rothanethponn.workers.dev/sync-signal"
+
+
+def sync_to_worker(payload: dict) -> bool:
+    """Sync OPEN signals and TP1/TP2/BE/SL updates to Cloudflare Worker KV ledger."""
+    try:
+        token, _ = get_tg_creds()
+        if not token:
+            return False
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            WORKER_SYNC_URL,
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "x-sync-key": token,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            resp = json.loads(r.read().decode("utf-8"))
+            return bool(resp.get("ok"))
+    except Exception as e:
+        print(f"WARN: Worker sync failed (non-fatal): {e}")
+        return False
+
+
 # --- Market Data (TwelveData Spot XAU/USD if key provided, else Yahoo GC=F) ---
 def fetch_yahoo(interval: str, range_str: str):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval={interval}&range={range_str}"
@@ -554,10 +581,20 @@ def main():
 
     # 1. Check active trades TP1 / TP2 / SL
     for tf_name, bars in (("M5", tfs["5m"]), ("M15", tfs["15m"])):
-        upd = check_active_trade(tf_name, state["active"].get(tf_name), bars[-1], state)
+        active_ref = state["active"].get(tf_name)
+        upd = check_active_trade(tf_name, active_ref, bars[-1], state)
         if upd:
             send_telegram(f"😎 <b>កំពូលអ្នកត្រេត — Update</b>\n{upd}\n🕒 {kh_time_str()} (KH)")
             print(f"TRADE_UPDATE {tf_name}: {upd}")
+            if active_ref:
+                st = "TP1_HIT" if (active_ref.get("status") == "OPEN" and active_ref.get("tp1_hit")) else active_ref.get("status", "CLOSED")
+                sync_to_worker({
+                    "event": "UPDATE",
+                    "tf": tf_name,
+                    "side": active_ref.get("side"),
+                    "entry": active_ref.get("entry"),
+                    "status": st,
+                })
 
     # 2. Skip new entries if USD High-Impact Red Folder News is within +/-30 mins
     news_block, news_title = has_imminent_usd_red_news(30)
@@ -592,6 +629,16 @@ def main():
         state["active"][tf_name] = sig
         card = format_signal_card(tf_name, mode_lbl, sig, trends, source, dxy_str)
         send_telegram(card)
+        sync_to_worker({
+            "event": "OPEN",
+            "tf": tf_name,
+            "bar_t": sig["bar_t"],
+            "side": sig["side"],
+            "entry": sig["entry"],
+            "sl": sig["sl"],
+            "tp1": sig["tp1"],
+            "tp2": sig["tp2"],
+        })
         alerts_sent += 1
         print(f"ALERT_SENT {tf_name}: {sig['side']} @ {sig['entry']}")
 
