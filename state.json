@@ -14,7 +14,7 @@
       "adx": 30.6,
       "rsi": 48.0,
       "atr": 5.03,
-      "tp1_hit": false,
+      "tp1_hit": true,
       "status": "OPEN"
     },
     "M15": null
