@@ -329,7 +329,30 @@ def in_killzone(ts_utc: int) -> bool:
     return 7 <= dt.hour < 19
 
 
-def evaluate_signal(bars, htf_1h, htf_4h, mode: str, idx: int = -2):
+def compute_liquidity_levels(bars_15m, bars_1h):
+    """Compute Asian Session High/Low (00:00..07:00 UTC) and Previous Day High/Low (PDH/PDL)."""
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    today_str = now_utc.strftime("%Y-%m-%d")
+    yest_str = (now_utc - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    asia_bars = [
+        b for b in (bars_15m or [])
+        if datetime.datetime.fromtimestamp(b["t"], datetime.timezone.utc).strftime("%Y-%m-%d") == today_str
+        and 0 <= datetime.datetime.fromtimestamp(b["t"], datetime.timezone.utc).hour < 7
+    ]
+    asia_high = max((b["h"] for b in asia_bars), default=None)
+    asia_low = min((b["l"] for b in asia_bars), default=None)
+
+    yest_bars = [
+        b for b in (bars_1h or [])
+        if datetime.datetime.fromtimestamp(b["t"], datetime.timezone.utc).strftime("%Y-%m-%d") == yest_str
+    ]
+    pdh = max((b["h"] for b in yest_bars), default=None)
+    pdl = min((b["l"] for b in yest_bars), default=None)
+    return {"asia_high": asia_high, "asia_low": asia_low, "pdh": pdh, "pdl": pdl}
+
+
+def evaluate_signal(bars, htf_1h, htf_4h, mode: str, idx: int = -2, liq=None):
     """
     Evaluate signal on closed bar `idx` (default -2 = latest completed bar).
     mode: "Normal" or "Strict"
@@ -374,8 +397,19 @@ def evaluate_signal(bars, htf_1h, htf_4h, mode: str, idx: int = -2):
     bull_retest = b["l"] <= e21[i] * 1.0005 and b["c"] > e21[i] and b["c"] > b["o"]
     bear_retest = b["h"] >= e21[i] * 0.9995 and b["c"] < e21[i] and b["c"] < b["o"]
 
-    bull_smc = bull_bos or bull_sweep or bull_retest
-    bear_smc = bear_bos or bear_sweep or bear_retest
+    # Institutional Liquidity Sweep of Asian High/Low or PDH/PDL
+    inst_bull_tags = []
+    inst_bear_tags = []
+    if liq:
+        for lbl, lvl in (("Asia Low", liq.get("asia_low")), ("PDL", liq.get("pdl"))):
+            if lvl is not None and b["l"] < lvl < b["c"] and b["c"] > b["o"]:
+                inst_bull_tags.append(f"{lbl} ({lvl:.1f})")
+        for lbl, lvl in (("Asia High", liq.get("asia_high")), ("PDH", liq.get("pdh"))):
+            if lvl is not None and b["h"] > lvl > b["c"] and b["c"] < b["o"]:
+                inst_bear_tags.append(f"{lbl} ({lvl:.1f})")
+
+    bull_smc = bull_bos or bull_sweep or bull_retest or bool(inst_bull_tags)
+    bear_smc = bear_bos or bear_sweep or bear_retest or bool(inst_bear_tags)
 
     # 5. HTF alignment
     if mode == "Strict":
@@ -604,6 +638,7 @@ def main():
         return
 
     # 3. Evaluate new signals on latest completed bar (-2) with strict freshness & anti-overlap
+    liq = compute_liquidity_levels(tfs["15m"], tfs["1h"])
     now_utc = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     checks = [
         ("M5", "Normal", tfs["5m"], "Normal", 6 * 60),
@@ -614,7 +649,7 @@ def main():
         # Never spam an overlapping signal if a trade is already active on this TF
         if state["active"].get(tf_name) and state["active"][tf_name].get("status") == "OPEN":
             continue
-        sig = evaluate_signal(bars, h1_t, h4_t, mode, idx=-2)
+        sig = evaluate_signal(bars, h1_t, h4_t, mode, idx=-2, liq=liq)
         if not sig or sig["bar_t"] <= state["last_bar"].get(tf_name, 0):
             continue
         # Anti-stale check: bar close must be fresh AND live price still near entry (<= 0.8x ATR)
