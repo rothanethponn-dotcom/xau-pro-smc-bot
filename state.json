@@ -5,19 +5,7 @@
   },
   "active": {
     "M5": null,
-    "M15": {
-      "side": "SELL",
-      "bar_t": 1797956100,
-      "entry": 3594.46,
-      "sl": 3622.33,
-      "tp1": 3566.59,
-      "tp2": 3538.72,
-      "adx": 24.6,
-      "rsi": 49.4,
-      "atr": 9.29,
-      "tp1_hit": false,
-      "status": "OPEN"
-    }
+    "M15": null
   },
   "history": [
     {
@@ -55,6 +43,12 @@
       "side": "SELL",
       "result": "FULL_TP",
       "closed_t": 1797880786
+    },
+    {
+      "tf": "M15",
+      "side": "SELL",
+      "result": "SL",
+      "closed_t": 1798087500
     }
   ]
 }
