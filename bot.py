@@ -637,45 +637,47 @@ def main():
         print(f"NEWS_BLOCKED | {news_title} | {source} {price:.2f}")
         return
 
-    # 3. Evaluate new signals on latest completed bar (-2) with strict freshness & anti-overlap
-    liq = compute_liquidity_levels(tfs["15m"], tfs["1h"])
-    now_utc = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-    checks = [
-        ("M5", "Normal", tfs["5m"], "Normal", 6 * 60),
-        ("M15", "Strict A+", tfs["15m"], "Strict", 16 * 60),
-    ]
+    # 3. Auto-signal alerts disabled per Boss request (On-Demand via Telegram AI only!)
+    AUTO_SIGNAL_ALERTS = False
     alerts_sent = 0
-    for tf_name, mode_lbl, bars, mode, max_age_sec in checks:
-        # Never spam an overlapping signal if a trade is already active on this TF
-        if state["active"].get(tf_name) and state["active"][tf_name].get("status") == "OPEN":
-            continue
-        sig = evaluate_signal(bars, h1_t, h4_t, mode, idx=-2, liq=liq)
-        if not sig or sig["bar_t"] <= state["last_bar"].get(tf_name, 0):
-            continue
-        # Anti-stale check: bar close must be fresh AND live price still near entry (<= 0.8x ATR)
-        bar_close_t = sig["bar_t"] + (300 if tf_name == "M5" else 900)
-        age_sec = now_utc - bar_close_t
-        price_drift = abs(price - sig["entry"])
-        if age_sec > max_age_sec or price_drift > 0.8 * sig.get("atr", 5.0):
-            print(f"SKIP_STALE {tf_name}: age={age_sec}s drift={price_drift:.2f}")
-            continue
+    if AUTO_SIGNAL_ALERTS:
+        liq = compute_liquidity_levels(tfs["15m"], tfs["1h"])
+        now_utc = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        checks = [
+            ("M5", "Normal", tfs["5m"], "Normal", 6 * 60),
+            ("M15", "Strict A+", tfs["15m"], "Strict", 16 * 60),
+        ]
+        for tf_name, mode_lbl, bars, mode, max_age_sec in checks:
+            # Never spam an overlapping signal if a trade is already active on this TF
+            if state["active"].get(tf_name) and state["active"][tf_name].get("status") == "OPEN":
+                continue
+            sig = evaluate_signal(bars, h1_t, h4_t, mode, idx=-2, liq=liq)
+            if not sig or sig["bar_t"] <= state["last_bar"].get(tf_name, 0):
+                continue
+            # Anti-stale check: bar close must be fresh AND live price still near entry (<= 0.8x ATR)
+            bar_close_t = sig["bar_t"] + (300 if tf_name == "M5" else 900)
+            age_sec = now_utc - bar_close_t
+            price_drift = abs(price - sig["entry"])
+            if age_sec > max_age_sec or price_drift > 0.8 * sig.get("atr", 5.0):
+                print(f"SKIP_STALE {tf_name}: age={age_sec}s drift={price_drift:.2f}")
+                continue
 
-        state["last_bar"][tf_name] = sig["bar_t"]
-        state["active"][tf_name] = sig
-        card = format_signal_card(tf_name, mode_lbl, sig, trends, source, dxy_str)
-        send_telegram(card)
-        sync_to_worker({
-            "event": "OPEN",
-            "tf": tf_name,
-            "bar_t": sig["bar_t"],
-            "side": sig["side"],
-            "entry": sig["entry"],
-            "sl": sig["sl"],
-            "tp1": sig["tp1"],
-            "tp2": sig["tp2"],
-        })
-        alerts_sent += 1
-        print(f"ALERT_SENT {tf_name}: {sig['side']} @ {sig['entry']}")
+            state["last_bar"][tf_name] = sig["bar_t"]
+            state["active"][tf_name] = sig
+            card = format_signal_card(tf_name, mode_lbl, sig, trends, source, dxy_str)
+            send_telegram(card)
+            sync_to_worker({
+                "event": "OPEN",
+                "tf": tf_name,
+                "bar_t": sig["bar_t"],
+                "side": sig["side"],
+                "entry": sig["entry"],
+                "sl": sig["sl"],
+                "tp1": sig["tp1"],
+                "tp2": sig["tp2"],
+            })
+            alerts_sent += 1
+            print(f"ALERT_SENT {tf_name}: {sig['side']} @ {sig['entry']}")
 
     save_state(state)
     print(f"CHECK_DONE | {source} {price:.2f} | DXY={dxy_str} | M5={m5_t} M15={m15_t} 1H={h1_t} 4H={h4_t} | alerts={alerts_sent}")
